@@ -23,6 +23,7 @@ this.Trench = function(element, xory, type, edge) {
 	this.xory = xory; // either "x" or "y"
 	this.type = type; // "border" or "guide"
 	this.edge = edge; // "top", "left", "bottom", or "right"
+	this.snapEdge = type == "border" ? { left: "right", right: "left", top: "bottom", bottom: "top" }[edge] : edge;
 
 	// DOM elements for visible reflexes of the Trench
 	this.dom = {};
@@ -173,9 +174,12 @@ this.Trench.prototype = {
 				guideTrench.classList.add('guideTrench');
 				guideTrench.id = 'guideTrench'+this.id;
 				this.dom.guideTrench = guideTrench;
+				GroupItems.workSpace.appendChild(guideTrench);
 			}
-			iQ(guideTrench).css(this.guideRect);
-			GroupItems.workSpace.appendChild(guideTrench);
+			if(guideTrench._guideRect != this.guideRect) {
+				iQ(guideTrench).css(this.guideRect);
+				guideTrench._guideRect = this.guideRect;
+			}
 		}
 		else if(this.dom.guideTrench) {
 			this.dom.guideTrench.remove();
@@ -226,92 +230,16 @@ this.Trench.prototype = {
 		}
 	},
 
-	// Given a <Rect>, compute whether it overlaps with this trench. If it does, return an adjusted ("snapped") <Rect>; if it does not overlap, simply return false.
-	// Note that simply overlapping is not all that is required to be affected by this function.
-	// Trenches can only affect certain edges of rectangles... for example, a "left"-edge guide trench should only affect left edges of rectangles.
-	// We don't snap right edges to left-edged guide trenches. For border trenches, the logic is a bit different, so left snaps to right and top snaps to bottom.
-	// Parameters:
-	//   rect - (<Rect>) the rectangle in question
-	//   stationaryCorner   - which corner is stationary? by default, the top left.
-	//                        "topleft", "bottomleft", "topright", "bottomright"
-	//   assumeConstantSize - (boolean) whether the rect's dimensions are sacred or not
-	// Returns:
-	//   false - if rect does not overlap with this trench
-	//   newRect - (<Rect>) an adjusted version of rect, if it is affected by this trench
-	rectOverlaps: function(rect, stationaryCorner, assumeConstantSize) {
-		let edgeToCheck;
-		if(this.type == "border") {
-			switch(this.edge) {
-				case "left":
-					edgeToCheck = "right";
-					break;
-
-				case "right":
-					edgeToCheck = "left";
-					break;
-
-				case "top":
-					edgeToCheck = "bottom";
-					break;
-
-				case "bottom":
-					edgeToCheck = "top";
-					break;
-			}
-		} else {
-			// if trench type is guide or barrier...
-			edgeToCheck = this.edge;
-		}
-
+	// Return the edge eligible for this trench, or false if the rectangle cannot snap to it.
+	getSnapEdge: function(rect, resizeStart) {
+		let edgeToCheck = this.snapEdge;
+		let position = rect[edgeToCheck];
+		if(position <= this.position - this.radius || position >= this.position + this.radius) { return false; }
+		if(resizeStart && !Trenches.inResizeDirection(resizeStart[edgeToCheck], position, this.position)) { return false; }
+		// Only eligible guides need to check which groups block the snap.
+		if(!this.activeRange) { this.calculateActiveRange(); }
 		let range = edgeToCheck == 'left' || edgeToCheck == 'right' ? rect.yRange : rect.xRange;
-		if(!this.ruleOverlaps(rect[edgeToCheck], range)) { return false; }
-
-		rect = new Rect(rect);
-		rect.adjustedEdge = edgeToCheck;
-		switch(edgeToCheck) {
-			case "left":
-				if(stationaryCorner.indexOf('right') > -1) {
-					rect.width = rect.right - this.position;
-				}
-				rect.left = this.position;
-				break;
-
-			case "right":
-				if(assumeConstantSize) {
-					rect.left = this.position - rect.width;
-				} else {
-					let newWidth = this.position - rect.left;
-					rect.width = newWidth;
-				}
-				break;
-
-			case "top":
-				if(stationaryCorner.indexOf('bottom') > -1) {
-					rect.height = rect.bottom - this.position;
-				}
-				rect.top = this.position;
-				break;
-
-			case "bottom":
-				if(assumeConstantSize) {
-					rect.top = this.position - rect.height;
-				} else {
-					let newHeight = this.position - rect.top;
-					rect.height = newHeight;
-				}
-				break;
-		}
-
-		return rect;
-	},
-
-	// Computes whether the given "rule" (a line segment, essentially), given by the position and range arguments, overlaps with the current trench.
-	// Note that this function assumes that the rule and the trench are in the same direction: both horizontal, or both vertical.
-	// Parameters:
-	//   position - (integer) a position in px
-	//   range - (<Range>) the rule's range
-	ruleOverlaps: function(position, range) {
-		return (this.position - this.radius < position && position < this.position + this.radius && this.activeRange.overlaps(range));
+		return this.activeRange.overlaps(range) && edgeToCheck;
 	},
 
 	// Computes whether the given boundary (given as a position and its active range), perpendicular to the trench, intercepts the trench or not.
@@ -343,10 +271,7 @@ this.Trench.prototype = {
 
 	// Computes and sets the <activeRange> for the trench, based on the <GroupItems> around.
 	// This makes it so trenches' active ranges don't extend through other groupItems.
-	calculateActiveRange: function(pageBounds) {
-		if(pageBounds && this.type == 'guide') {
-			this.range = new Range(0, this.xory == 'x' ? pageBounds.height : pageBounds.width);
-		}
+	calculateActiveRange: function() {
 		// set it to the default: just the range itself.
 		this.setActiveRange(this.range);
 
@@ -470,12 +395,13 @@ this.Trenches = {
 	activateOthersTrenches: function(element, pageBounds) {
 		for(let t of this.trenches.values()) {
 			t.active = false;
-			t.showGuide = false;
 			if(t.el !== element && (!t.parentItem || (!t.parentItem.hidden && !t.parentItem.isAFauxItem
 			&& !t.parentItem.isDragging && !t.parentItem.isResizing))) {
 				t.active = true;
-				t.calculateActiveRange(pageBounds);
-			}
+				if(pageBounds && t.type == 'guide') { t.range.max = t.xory == 'x' ? pageBounds.height : pageBounds.width; }
+				t.activeRange = null;
+				if(this.showDebug) { t.calculateActiveRange(); }
+			} else { t.showGuide = false; }
 			t.show(); // debug
 		}
 	},
@@ -489,10 +415,12 @@ this.Trenches = {
 		}
 	},
 
-	// Hide all guides (dotted lines) en masse.
-	hideGuides: function() {
+	// Refresh selected guide geometry and remove guides that no longer match.
+	updateGuides: function(snappedTrenches) {
 		for(let t of this.trenches.values()) {
-			t.showGuide = false;
+			let show = snappedTrenches?.get(t.snapEdge) == t;
+			if(!show && !t.showGuide) { continue; }
+			t.showGuide = show;
 			t.show();
 		}
 	},
@@ -587,6 +515,11 @@ this.Trenches = {
 		return result;
 	},
 
+	// A resize snap can return to its starting edge but cannot reverse the resize or move an untouched edge.
+	inResizeDirection: function(start, current, target) {
+		return target == start || Math.sign(target - start) == Math.sign(current - start);
+	},
+
 	// Used to "snap" an object's bounds to active trenches and to the edge of the window.
 	// If the meta key is down (<Key.meta>), it will not snap but will still enforce the rect not leaving the safe bounds of the window.
 	// Parameters:
@@ -597,18 +530,14 @@ this.Trenches = {
 	// Returns:
 	//   (<Rect>) - the updated bounds, if they were updated
 	//   false - if the bounds were not updated
-	snap: function(rect, stationaryCorner, assumeConstantSize) {
-		// hide all the guide trenches, because the correct ones will be turned on later.
-		Trenches.hideGuides();
-
+	snap: function(rect, stationaryCorner, assumeConstantSize, resizeStart) {
 		let candidates = new Map();
 
 		for(let t of this.trenches.values()) {
 			if(!t.active) { continue; }
 
-			let candidate = t.rectOverlaps(rect, stationaryCorner, assumeConstantSize);
-			if(!candidate) { continue; }
-			let edge = candidate.adjustedEdge;
+			let edge = t.getSnapEdge(rect, resizeStart);
+			if(!edge) { continue; }
 			let distance = Math.abs(rect[edge] - t.position);
 			let current = candidates.get(edge);
 			let preferLower = edge == 'left' || edge == 'right' ? this.preferLeft : this.preferTop;

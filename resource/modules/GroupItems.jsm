@@ -514,7 +514,7 @@ this.GroupItem.prototype = {
 		if(!options.classic && !UI.classic) {
 			return new Rect(this._gridBounds);
 		}
-		return new Rect(this.bounds);
+		return new Rect(DraggingGroup?.dragBounds?.get(this) || this.bounds);
 	},
 
 	// Sets the bounds with the given <Rect>, animating unless "immediately" is false.
@@ -523,6 +523,10 @@ this.GroupItem.prototype = {
 	//   immediately - true if it should not animate; default false
 	//   force - true to always update the DOM even if the bounds haven't changed; default false
 	setBounds: function(inRect, immediately, force) {
+		if(this.applyBounds(inRect, immediately, force)) { this.save(); }
+	},
+
+	applyBounds: function(inRect, immediately, force) {
 		// In grid mode, we don't control the group's bounds here. Reset everything so that it's all set up again if necessary later.
 		if(!UI.classic) {
 			if(this._userBounds) {
@@ -591,24 +595,10 @@ this.GroupItem.prototype = {
 
 		UI.clearShouldResizeItems();
 		this.setTrenches(rect);
-		this.save();
-	},
-
-	setSize: function(bounds, arrange) {
-		if(bounds && !bounds.equals(this.bounds)) {
-			this.bounds = bounds;
-			UI.clearShouldResizeItems();
-			this.setTrenches(bounds);
-			this.save();
-		}
-
-		if(arrange) {
-			this.arrange();
-		}
+		return true;
 	},
 
 	// Pushes all other items away so none overlap this Item.
-	// Called by the drag handler in classic mdoe.
 	// Parameters:
 	//  immediately - boolean for doing the pushAway without animation
 	//  safeBounds - the safe bounds shared by the current layout operation
@@ -842,10 +832,11 @@ this.GroupItem.prototype = {
 		let defaultRadius = Trenches.defaultRadius;
 		Trenches.defaultRadius = 2 * defaultRadius; // bump up from 10 to 20!
 
-		new GroupDrag(this);
-		DraggingGroup.start(true);
-		DraggingGroup.snap('none');
-		DraggingGroup.stop(immediately);
+		let drag = new GroupDrag(this);
+		drag.start(true);
+		drag.snap('none');
+		drag.stop();
+		this.pushAway(immediately, drag.safeWindowBounds);
 
 		Trenches.defaultRadius = defaultRadius;
 	},
@@ -1598,13 +1589,7 @@ this.GroupItem.prototype = {
 
 	// Returns true if the groupItem should stack (instead of grid).
 	isOverflowing: function() {
-		let count = this.children.length;
-		let box = this.getContentBounds();
-		let arrObj = TabItems.arrange(count, box, this.tileIcons);
-
-		this._columns = arrObj.overflowing ? null : arrObj.columns;
-
-		return arrObj.overflowing;
+		return TabItems.arrange(this.children.length, this.getContentBounds(), this.tileIcons).overflowing;
 	},
 
 	// Freezes current item size (when removing a child).
@@ -1661,18 +1646,16 @@ this.GroupItem.prototype = {
 			return;
 		}
 
-		let shouldStack =	this.showThumbs
-					&& this.isOverflowing()
-					&& !UI.single
-					&& !this.expanded
-					&& this.stackTabs;
-
-		// if we should stack and we're not expanded
-		if(shouldStack) {
-			this._stackArrange();
-		} else {
-			this._gridArrange();
+		let measuredBounds, fit;
+		if(this.showThumbs && !UI.single && !this.expanded && (this.stackTabs || this.isStacked)) {
+			measuredBounds = this.getContentBounds();
+			fit = TabItems.arrange(this.children.length, measuredBounds, this.tileIcons);
+			if(this.stackTabs && fit.overflowing) {
+				this._stackArrange();
+				return;
+			}
 		}
+		this._gridArrange(measuredBounds, fit);
 	},
 
 	// Arranges the children in a stack.
@@ -1786,14 +1769,9 @@ this.GroupItem.prototype = {
 	},
 
 	// Arranges the children into a grid.
-	_gridArrange: function() {
+	_gridArrange: function(measuredBounds, fit) {
 		this.container.classList.remove('stackedGroup');
 		this.isStacked = false;
-
-		let cols;
-		if(!this.expanded) {
-			cols = this._columns;
-		}
 
 		// Ensure the tab items are shown in the right order.
 		this.reorderTabItemsBasedOnTabOrder(true);
@@ -1838,7 +1816,9 @@ this.GroupItem.prototype = {
 			child.inVisibleStack();
 		}
 
-		this._lastTabSize = TabItems.arrange(count, bounds, this.tileIcons, cols);
+		// Removing the stacked class can change the grid width. Keep the previous column seed when refitting.
+		this._lastTabSize = measuredBounds && measuredBounds.equals(bounds) ? fit
+			: TabItems.arrange(count, bounds, this.tileIcons, fit && !fit.overflowing && fit.columns);
 		let { tabWidth, tabHeight, tabPadding, controlsOffset, fontSize, labelTopMargin, favIconSize, favIconOffset, columns, overflowing } = this._lastTabSize;
 		let spaceWidth = tabWidth + (tabPadding *2);
 		let spaceHeight = tabHeight + (tabPadding *2);

@@ -1941,8 +1941,6 @@ this.UI = {
 			setBounds: function(bounds) {
 				this.$container.css(bounds);
 			},
-			// we don't need to pushAway the phantom item at the end, because when we create a new GroupItem, it'll do the actual pushAway.
-			pushAway: function() {},
 		};
 
 		let finalize = () => {
@@ -1972,7 +1970,7 @@ this.UI = {
 		DraggingGroup.start();
 	},
 
-	_updateClassicLayout: function(manual, items = [...GroupItems]) {
+	_updateClassicLayout: function(manual, items = [...GroupItems], changedGroups) {
 		let state = this._classicResize;
 		let reset = !state || state.groupCount != items.length;
 		let boundsChanged = false;
@@ -1984,7 +1982,11 @@ this.UI = {
 				boundsChanged = boundsChanged || !applied.equals(item.bounds);
 			}
 		}
-		if(!reset && !boundsChanged) { return state; }
+		if(!reset && !boundsChanged) {
+			// A resize can return to a tracked layout with a new preferred size.
+			if(changedGroups) { Storage.saveGroupItems(gWindow, changedGroups.map(item => item.getStorageData())); }
+			return state;
+		}
 		reset = reset || !manual;
 
 		let pageBounds = manual ? this.getPageBounds(true) : this.getPageBounds();

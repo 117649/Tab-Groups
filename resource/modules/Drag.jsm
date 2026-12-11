@@ -14,7 +14,7 @@ this.DraggingGroup = null;
 //   resizing - whether the groupitem is being resized rather than repositioned
 //   callback - a method that will be called when the drag operation ends
 this.GroupDrag = function(item, e, resizing, callback) {
-	if(DraggingGroup?.external) { DraggingGroup.end(); }
+	if(DraggingGroup?.external || DraggingGroup?.dragBounds) { DraggingGroup.end(); }
 	GroupDrag.clearExternal();
 	DraggingGroup = this;
 	this.item = item;
@@ -40,15 +40,16 @@ this.GroupDrag = function(item, e, resizing, callback) {
 	this.startBounds = this.item.getBounds();
 	if(e) {
 		this.startMouse = new Point(e.clientX, e.clientY);
-		if(!resizing) {
-			e.preventDefault();
-			if(this.item.isAFauxItem) {
-				this.item.setBounds(new Rect(this.startMouse.y, this.startMouse.x, 0, 0));
-			}
+		// Take ownership at mousedown so the native resizer cannot resume after Escape.
+		e.preventDefault();
+		if(!resizing && this.item.isAFauxItem) {
+			this.item.setBounds(new Rect(this.startMouse.y, this.startMouse.x, 0, 0));
 		}
 	}
 
 	if(resizing) {
+		this.container.setCapture?.(false);
+		this.resizeCorner = this.startMouse.x < this.startBounds.center().x ? 'topright' : 'topleft';
 		this.item.isResizing = true;
 		this.start();
 	}
@@ -122,7 +123,6 @@ this.GroupDrag.handleEvent = function(e) {
 
 this.GroupDrag.prototype = {
 	minDragDistance: 3,
-	_stoppedMoving: null,
 
 	check: function() {
 		return DraggingGroup == this;
@@ -209,6 +209,9 @@ this.GroupDrag.prototype = {
 			try { this.dropFrame?.tabGroups.DraggingGroup?.end(); } catch(ex) {}
 			this.dropFrame = frame;
 			if(frame) {
+				this.resetPreview();
+				Trenches.updateGuides();
+				Trenches.activateOthersTrenches(this.container, UI.getPageBounds());
 				frame.tabGroups.GroupDrag.receive(this.item, this.startMouse.x - this.startBounds.left, this.startMouse.y - this.startBounds.top);
 			}
 		}
@@ -252,6 +255,11 @@ this.GroupDrag.prototype = {
 
 		this.item.isDragging = true;
 
+		if(this.startMouse && !this.item.isAFauxItem) {
+			this.dragBounds = new Map();
+			Listeners.add(gWindow, 'keydown', this, true);
+			Listeners.add(window, 'willhidetabview', this);
+		}
 		let pageBounds = UI.getPageBounds(true);
 		this.safeWindowBounds = GroupItems.getSafeWindowBounds(pageBounds);
 
@@ -262,6 +270,18 @@ this.GroupDrag.prototype = {
 		if(!this.check()) { return; }
 
 		switch(e.type) {
+			case 'willhidetabview':
+				this.end();
+				break;
+
+			case 'keydown':
+				if(e.key == 'Escape') {
+					e.preventDefault();
+					e.stopPropagation();
+					this.end();
+				}
+				break;
+
 			case 'mousemove':
 				// global drag tracking
 				UI.lastMoveTime = Date.now();
@@ -269,25 +289,13 @@ this.GroupDrag.prototype = {
 				let mouse = new Point(e.clientX, e.clientY);
 
 				if(this.item.isResizing) {
-					// Forcing a reflush to get the real dimensions on each mousemove lags a lot.
-					// So simply update the item's .bounds property for now with the calc'ed dimensions.
-					let x = this.startBounds.width + (mouse.x - this.startMouse.x);
-					let y = this.startBounds.height + (mouse.y - this.startMouse.y);
-					let validSize = GroupItems.calcValidSize({ x, y });
-					let bounds = this.item.getBounds({ real: true });
-					bounds.width = validSize.x;
-					bounds.height = validSize.y;
-					this.item.setSize(bounds);
+					let dx = mouse.x - this.startMouse.x;
+					let x = this.startBounds.width + (this.resizeCorner == 'topright' ? -dx : dx);
+					let y = this.startBounds.height + mouse.y - this.startMouse.y;
+					let size = GroupItems.calcValidSize({ x, y });
+					let bounds = new Rect(this.startBounds.left, this.startBounds.top, size.x, size.y);
+					this.constrainBounds(bounds, true);
 					this.snapGetBounds();
-
-					// If we stop dragging for a bit, reaarange the items immediately,
-					// makes it seem snappier without sacrificing responsiveness.
-					if(this._stoppedMoving) {
-						this._stoppedMoving.cancel();
-					}
-					this._stoppedMoving = aSync(() => {
-						this.item.setSize(bounds, true);
-					}, 100);
 					break;
 				}
 
@@ -324,6 +332,159 @@ this.GroupDrag.prototype = {
 		}
 	},
 
+	// Only the preview moves during a gesture. The group's stored bounds and tab layout are committed on drop.
+	previewGroup: function(group, rect) {
+		let current = this.dragBounds.get(group) || group.bounds;
+		if(rect.equals(current)) { return false; }
+		if(rect.equals(group.bounds)) { this.dragBounds.delete(group); }
+		else { this.dragBounds.set(group, rect); }
+		group.$container.css(rect);
+		if(group != this.item) { group.setTrenches(rect); }
+		return true;
+	},
+
+	resetPreview: function() {
+		for(let group of this.dragBounds.keys()) { this.previewGroup(group, group.bounds); }
+	},
+
+	// Release edges the pointer no longer presses and display the resulting preview. Report whether any neighbor changed.
+	applyPreview: function(bounds, walls) {
+		let gutter = GroupItems.defaultGutter;
+		let changed = false;
+		for(let [group, wall] of walls) {
+			if(group == this.item) { continue; }
+			let rect = new Rect(group.bounds);
+			for(let [near, far, crossNear, crossFar] of [['left','right','top','bottom'], ['top','bottom','left','right']]) {
+				if(bounds[crossNear] >= group.bounds[crossFar] + gutter || bounds[crossFar] <= group.bounds[crossNear] - gutter) { continue; }
+				if(wall[near] > rect[near]) {
+					let anchored = rect[far];
+					rect[near] = Math.max(rect[near], Math.min(wall[near], bounds[far] + gutter));
+					rect[far] = anchored;
+				} else if(wall[far] < rect[far]) {
+					rect[far] = Math.min(rect[far], Math.max(wall[far], bounds[near] - gutter));
+				}
+			}
+			if(this.previewGroup(group, rect)) { changed = true; }
+		}
+		this.previewGroup(this.item, bounds);
+		return changed;
+	},
+
+	// Only pointer movement can push a neighbor. A snap preview or release treats its current edges as fixed.
+	constrainBounds: function(bounds, push) {
+		let safeBounds = this.safeWindowBounds;
+		if(this.resizeCorner) {
+			let fromLeft = this.resizeCorner == 'topright';
+			let width = fromLeft ? this.startBounds.right - safeBounds.left : safeBounds.right - this.startBounds.left;
+			bounds.width = Math.min(bounds.width, Math.max(GroupItems.minGroupWidth, width));
+			bounds.height = Math.min(bounds.height, Math.max(GroupItems.minGroupHeight, safeBounds.bottom - this.startBounds.top));
+			bounds.left = fromLeft ? this.startBounds.right - bounds.width : this.startBounds.left;
+			bounds.top = this.startBounds.top;
+		}
+		if(bounds.width <= safeBounds.width) {
+			bounds.left = Math.max(safeBounds.left, Math.min(bounds.left, safeBounds.right - bounds.width));
+		} else {
+			bounds.left = RTL ? safeBounds.right - bounds.width : safeBounds.left;
+		}
+		bounds.top = Math.max(safeBounds.top, Math.min(bounds.top, safeBounds.bottom - bounds.height));
+		if(!this.dragBounds) { return; }
+
+		let walls = this.dragBounds;
+		let from = walls.get(this.item) || this.item.bounds;
+		let gutter = GroupItems.defaultGutter;
+		// A shared edge computed as left + width can differ by a few floating-point units from the same interpolated edge.
+		let precision = Number.EPSILON * 8 * Math.max(1, safeBounds.width, safeBounds.height);
+		function overlapTimes(low, high, nextLow, nextHigh, wallLow, wallHigh) {
+			// A saved group may already be inside the gutter. Count an inward push from its current edge.
+			let clearance = Math.max(wallLow - high, low - wallHigh);
+			let closingBefore = high <= wallLow + precision && nextHigh > high + precision;
+			let closingAfter = low >= wallHigh - precision && nextLow < low - precision;
+			wallLow -= gutter;
+			wallHigh += gutter;
+			let before = high <= wallLow + precision || closingBefore, after = low >= wallHigh - precision || closingAfter;
+			let endsBefore = nextHigh <= wallLow + precision, endsAfter = nextLow >= wallHigh - precision;
+			if(before && endsBefore || after && endsAfter) { return null; }
+			let enter = before ? (wallLow - high) / (nextHigh - high) : after ? (wallHigh - low) / (nextLow - low) : -Infinity;
+			let leave = endsBefore ? (wallLow - high) / (nextHigh - high) : endsAfter ? (wallHigh - low) / (nextLow - low) : Infinity;
+			return { enter: before || after ? Math.max(0, enter) : enter, leave, before, clearance, closing: closingBefore || closingAfter };
+		}
+
+		// Find the first minimum-sized edge along the path, then let the unblocked axis continue from there.
+		sweep: for(let pass = 0; pass < 2 && !from.equals(bounds); pass++) {
+			let first = 1, wallX = null, wallY = null;
+			let contacts = [];
+			for(let group of GroupItems) {
+				if(group == this.item || group.hidden) { continue; }
+				let wall = walls.get(group) || group.bounds;
+				let x = overlapTimes(from.left, from.right, bounds.left, bounds.right, wall.left, wall.right);
+				if(!x) { continue; }
+				let y = overlapTimes(from.top, from.bottom, bounds.top, bounds.bottom, wall.top, wall.bottom);
+				if(!y) { continue; }
+				// Inside an old narrow gap, allow sliding or retreat along any side that keeps the existing clearance.
+				let gap = Math.max(x.clearance, y.clearance);
+				if(gap >= -precision && gap < gutter - precision && (!x.closing && x.clearance >= gap - precision
+				|| !y.closing && y.clearance >= gap - precision)) { continue; }
+				let enter = Math.max(x.enter, y.enter);
+				if(enter < 0) {
+					// Allow an existing overlap to slide free without increasing its area.
+					let overlap = from.intersection(wall);
+					if(overlap && bounds.intersection(wall)?.area() > overlap.area()) { bounds.copy(from); break sweep; }
+					continue;
+				}
+				let leave = Math.min(x.leave, y.leave);
+				if(enter > first || enter >= leave) { continue; }
+				// At an exact corner choose one face. Positive overlap on the other axis is required after entry.
+				let horizontal = x.enter >= y.enter;
+				let near = horizontal ? 'left' : 'top', far = horizontal ? 'right' : 'bottom';
+				let size = horizontal ? 'width' : 'height';
+				let forward = (horizontal ? x : y).before;
+				let edge = forward ? far : near;
+				let room = push ? Math.max(0, wall[size] - (horizontal ? GroupItems.minGroupWidth : GroupItems.minGroupHeight)) : 0;
+				let limit = forward ? Math.max(from[edge], wall[near] - gutter + room) : Math.min(from[edge], wall[far] + gutter - room);
+				let stop = room ? Math.max(enter, (limit - from[edge]) / (bounds[edge] - from[edge])) : enter;
+				let hit = { group, near, far, size, edge, forward, enter, leave, stop, limit };
+				if(room) { contacts.push(hit); }
+				if(stop > first || stop >= leave) { continue; }
+				if(stop < first) { wallX = wallY = null; }
+				first = stop;
+				if(horizontal) { wallX = hit; } else { wallY = hit; }
+			}
+
+			let at = (key, time) => from[key] + (bounds[key] - from[key]) * time;
+			for(let hit of contacts) {
+				// Stop pushing as soon as the moving group slides past this face or another contact stops its travel.
+				let until = Math.min(first, hit.leave);
+				if(until <= hit.enter) { continue; }
+				let rect = new Rect(walls.get(hit.group) || hit.group.bounds);
+				let position = (until == hit.stop ? hit.limit : at(hit.edge, until)) + (hit.forward ? gutter : -gutter);
+				if(hit.forward) {
+					let anchored = rect[hit.far];
+					rect[hit.near] = position;
+					rect[hit.far] = anchored;
+				} else { rect[hit.far] = position; }
+				if(walls == this.dragBounds) { walls = new Map(walls); }
+				walls.set(hit.group, rect);
+			}
+			if(!wallX && !wallY) { break; }
+			let contact = new Rect(at('left', first), at('top', first), at('width', first), at('height', first));
+			for(let hit of [wallX, wallY]) {
+				if(!hit) { continue; }
+				if(hit.forward) {
+					if(this.item.isResizing) { contact[hit.far] = hit.limit; }
+					else { contact[hit.near] = hit.limit - contact[hit.size]; }
+				} else {
+					let anchored = contact[hit.far];
+					contact[hit.near] = hit.limit;
+					if(this.item.isResizing) { contact[hit.far] = anchored; }
+				}
+				bounds[hit.near] = contact[hit.near];
+				bounds[hit.size] = contact[hit.size];
+			}
+			from = contact;
+		}
+		if(push && this.applyPreview(bounds, walls)) { Trenches.activateOthersTrenches(this.container, UI.getPageBounds()); }
+	},
+
 	// Adjusts the given bounds according to the currently active trenches. Used by <Drag.snap>
 	// Parameters:
 	//   bounds             - (<Rect>) bounds
@@ -332,7 +493,7 @@ this.GroupDrag.prototype = {
 	//   assumeConstantSize - (boolean) whether the bounds' dimensions are sacred or not.
 	snapBounds: function(bounds, stationaryCorner, assumeConstantSize) {
 		if(!stationaryCorner) {
-			stationaryCorner = RTL ? 'topright' : 'topleft';
+			stationaryCorner = this.resizeCorner || (RTL ? 'topright' : 'topleft');
 		}
 		let original = new Rect(bounds);
 		let newRect;
@@ -342,7 +503,7 @@ this.GroupDrag.prototype = {
 
 		// if we aren't holding down the meta key or have trenches disabled...
 		if(!Keys.meta && !Trenches.disabled) {
-			newRect = Trenches.snap(bounds, stationaryCorner, assumeConstantSize);
+			newRect = Trenches.snap(bounds, stationaryCorner, assumeConstantSize, this.resizeCorner && this.startBounds);
 			// might be false if no changes were made
 			if(newRect) {
 				if(newRect.snappedTrenches) {
@@ -353,7 +514,7 @@ this.GroupDrag.prototype = {
 		}
 
 		// make sure the bounds are in the window.
-		newRect = this.snapToEdge(bounds, stationaryCorner, assumeConstantSize);
+		newRect = this.snapToEdge(bounds, stationaryCorner, assumeConstantSize, original);
 		if(newRect) {
 			bounds = newRect;
 			for(let [ edge, trench ] of newRect.snappedTrenches) {
@@ -373,16 +534,7 @@ this.GroupDrag.prototype = {
 				if(!assumeConstantSize && stationaryCorner.indexOf('bottom') > -1) { bounds.top = bottom - bounds.height; }
 			}
 
-			if(bounds.width <= safeBounds.width) {
-				bounds.left = Math.max(safeBounds.left, Math.min(bounds.left, safeBounds.right - bounds.width));
-			} else {
-				bounds.left = RTL ? safeBounds.right - bounds.width : safeBounds.left;
-			}
-			if(bounds.height <= safeBounds.height) {
-				bounds.top = Math.max(safeBounds.top, Math.min(bounds.top, safeBounds.bottom - bounds.height));
-			} else {
-				bounds.top = safeBounds.top;
-			}
+			this.constrainBounds(bounds);
 
 			let invalid = [];
 			for(let [ edge, trench ] of snappedTrenches) {
@@ -406,13 +558,7 @@ this.GroupDrag.prototype = {
 			}
 		}
 
-		Trenches.hideGuides();
-		for(let trench of snappedTrenches.values()) {
-			if(typeof(trench) == 'object') {
-				trench.showGuide = true;
-				trench.show();
-			}
-		}
+		Trenches.updateGuides(snappedTrenches);
 
 		return snappedTrenches.size || !bounds.equals(original) ? bounds : false;
 	},
@@ -448,27 +594,17 @@ this.GroupDrag.prototype = {
 	//   stationaryCorner   - which corner is stationary? by default, the top left in LTR mode, and top right in RTL mode.
 	//                        "topleft", "bottomleft", "topright", "bottomright"
 	//   assumeConstantSize - (boolean) whether the rect's dimensions are sacred or not
-	snapToEdge: function(rect, stationaryCorner, assumeConstantSize) {
+	snapToEdge: function(rect, stationaryCorner, assumeConstantSize, pointerBounds) {
 		let safeBounds = this.safeWindowBounds;
 		let snapRadius = (Keys.meta ? 0 : Trenches.defaultRadius);
 		let candidates = new Map();
-		if(rect.left < safeBounds.left + snapRadius) {
-			candidates.set('left', { edge: 'left', position: safeBounds.left,
-				distance: Math.abs(rect.left - safeBounds.left), trench: 'edge' });
+		for(let edge of [ 'left', 'right', 'top', 'bottom' ]) {
+			let position = safeBounds[edge];
+			let inset = edge == 'left' || edge == 'top' ? rect[edge] - position : position - rect[edge];
+			if(inset >= snapRadius) { continue; }
+			if(this.resizeCorner && !Trenches.inResizeDirection(this.startBounds[edge], pointerBounds[edge], position)) { continue; }
+			candidates.set(edge, { edge, position, distance: Math.abs(inset), trench: 'edge' });
 		}
-		if(rect.right > safeBounds.right - snapRadius) {
-			candidates.set('right', { edge: 'right', position: safeBounds.right,
-				distance: Math.abs(rect.right - safeBounds.right), trench: 'edge' });
-		}
-		if(rect.top < safeBounds.top + snapRadius) {
-			candidates.set('top', { edge: 'top', position: safeBounds.top,
-				distance: Math.abs(rect.top - safeBounds.top), trench: 'edge' });
-		}
-		if(rect.bottom > safeBounds.bottom - snapRadius) {
-			candidates.set('bottom', { edge: 'bottom', position: safeBounds.bottom,
-				distance: Math.abs(rect.bottom - safeBounds.bottom), trench: 'edge' });
-		}
-
 		return Trenches._applySnapCandidates(rect, candidates, stationaryCorner, assumeConstantSize);
 	},
 
@@ -509,20 +645,15 @@ this.GroupDrag.prototype = {
 			let box = this.item.getBounds();
 			box.left = this.startBounds.left + (mouse.x - this.startMouse.x);
 			box.top = this.startBounds.top + (mouse.y - this.startMouse.y);
-			this.item.setBounds(box, true);
+			this.constrainBounds(box, true);
 		}
 
 		this.snapGetBounds(stationaryCorner, true);
 	},
 
 	// Called in response to an <Item> draggable "stop" event.
-	// Parameters:
-	//  immediately - bool for doing the pushAway immediately, without animation
-	stop: function(immediately) {
+	stop: function() {
 		if(!this.check()) { return; }
-
-		Listeners.remove(gWindow, 'mousemove', this);
-		Listeners.remove(gWindow, 'mouseup', this);
 
 		if(!this.item.isResizing && !this.started) {
 			this.end();
@@ -533,40 +664,28 @@ this.GroupDrag.prototype = {
 		Trenches.activateOthersTrenches(this.container, pageBounds);
 
 		// We only snap the groups to a trench when it's finished dragging.
-		if(!this.item.isResizing) {
-			if(this.item.isAFauxItem) {
-				let box = this.item.getBounds();
-				let stationaryCorner = this.getStationaryCorner(this.startMouse, box);
-				this.snap(stationaryCorner);
-			} else {
-				this.snap(null, true);
+		let changedGroups;
+		if(this.dragBounds) {
+			let bounds = this.snapGetBounds(null, !this.item.isResizing);
+			if(bounds) { this.applyPreview(bounds, this.dragBounds); }
+			changedGroups = [...this.dragBounds.keys()];
+			for(let [group, rect] of this.dragBounds) {
+				if(group == this.item && this.item.isResizing) { group.userSize = rect.size(); }
+				else if(group != this.item && group.userSize) {
+					if(rect.width != group.bounds.width) { group.userSize.x = rect.width; }
+					if(rect.height != group.bounds.height) { group.userSize.y = rect.height; }
+				}
+				group.applyBounds(rect, true);
 			}
-		} else {
-			if(this._stoppedMoving) {
-				this._stoppedMoving.cancel();
-				this._stoppedMoving = null;
-			}
-			this.item.setSize(null, true);
-			this.snap();
-
-			// Remembers the current size as one the user has chosen.
-			this.item.userSize = new Point(this.item.bounds.width, this.item.bounds.height);
-			this.item.save();
-		}
-
-		Trenches.hideGuides();
-		this.item.isDragging = false;
-		this.item.isResizing = false;
-		this.container.classList.remove('dragging');
-		this.container.classList.remove('resizing');
-
-		this.item.pushAway(immediately, this.safeWindowBounds);
-
-		Trenches.disactivate();
+			this.dragBounds.clear();
+		} else if(this.item.isAFauxItem) {
+			let box = this.item.getBounds();
+			this.snap(this.getStationaryCorner(this.startMouse, box));
+		} else { this.snap(null, true); }
 
 		this.end();
 		// Programmatic resnap and faux-group creation have no manual start to record.
-		if(UI.classic && this.startMouse && !this.item.isAFauxItem) { UI._updateClassicLayout(true); UI._resize(true); }
+		if(changedGroups?.length) { UI._updateClassicLayout(true, undefined, changedGroups); UI._resize(true); }
 	},
 
 	clearDropTarget: function() {
@@ -720,6 +839,12 @@ this.GroupDrag.prototype = {
 			if(DraggingGroup == this) { DraggingGroup = null; }
 			return;
 		}
+		if(this.dragBounds) {
+			this.resetPreview();
+			Listeners.remove(gWindow, 'keydown', this, true);
+			Listeners.remove(window, 'willhidetabview', this);
+			if(this.item.isResizing) { this.container.releaseCapture?.(); }
+		}
 		if(this.dropWindows) { this.toggleDropListeners(false); }
 		if(this.native) {
 			this.clearDropTarget();
@@ -729,7 +854,8 @@ this.GroupDrag.prototype = {
 			Listeners.remove(gWindow, 'mousemove', this);
 			Listeners.remove(gWindow, 'mouseup', this);
 		}
-		this.container.classList.remove('dragging');
+		this.container.classList.remove('dragging', 'resizing');
+		this.item.isResizing = false;
 		this.item.isDragging = false;
 		Trenches.disactivate();
 		document.body.classList.remove('DraggingGroup');
