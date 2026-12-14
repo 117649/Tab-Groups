@@ -2694,7 +2694,6 @@ this.GroupItems = {
 		this._lastActiveList.append(groupItem);
 		this._save();
 		this.arrange(true);
-		Storage._prepWindowToRestoreInto(gWindow);
 		UI.updateTabButton();
 	},
 
@@ -2716,7 +2715,6 @@ this.GroupItems = {
 		this._save();
 		this.arrange(true);
 
-		Storage._prepWindowToRestoreInto(gWindow);
 		UI.updateTabButton();
 	},
 

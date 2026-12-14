@@ -278,21 +278,6 @@ this.TabView = {
 			return window._WindowIsClosing(event);
 		});
 
-		let parent = window.SessionWindowUI ?? window;
-		let code = parent.undoCloseTab.toString().replace(
-			/blankTabToRemove = targetWindow.gBrowser.selectedTab;\n\s*\}/,
-			`blankTabToRemove = targetWindow.gBrowser.selectedTab;
-    }
-    targetWindow.TabView.prepareUndoCloseTab(blankTabToRemove);`
-		).replace(
-			`if (tabsRemoved && blankTabToRemove)`,
-			`
-	targetWindow.TabView.afterUndoCloseTab();
-	if (tabsRemoved && blankTabToRemove)`);
-		if (!code.startsWith("function")) code = 'function ' + code;
-		Piggyback.add('TabView', parent, 'undoCloseTab',
-			Cu.evalInSandbox(`(${code})`, Globals.getSandbox(parent.undoCloseTab), null, window.location + `?${objName}.undoCloseTab`, 1));
-
 		Piggyback.add('TabView', gBrowser, 'updateTitlebar', () => {
 			if(this.isVisible()) {
 				document.title = this.windowTitle;
@@ -357,37 +342,6 @@ this.TabView = {
 		PageThumbs.removeExpirationFilter(this);
 
 		Piggyback.revert('TabView', window, 'WindowIsClosing');
-		// Tab Mix Plus may remove this compatibility hook before update shutdown reaches us.
-		if (window.Tabmix && (window.SessionWindowUI ?? window)._undoCloseTab?.toLocaleString()?.includes('TMP_ClosedTabs') === false) {
-			let sandbox;
-			if (window.SessionWindowUI) {
-				const lazy = {};
-				const modules = {
-					BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
-					PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
-					SessionStore: Services.vc.compare(Services.appinfo.version, "156.0a1") < 0 ? "resource:///modules/sessionstore/SessionStore.sys.mjs" : "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs",
-					TabMetrics: "moz-src:///browser/components/tabbrowser/TabMetrics.sys.mjs",
-				};
-				ChromeUtils.defineESModuleGetters(lazy, modules);
-				sandbox = window.Tabmix.getSandbox(window.SessionWindowUI, { scope: { lazy, Tabmix: window.Tabmix } });
-			}
-			window.Tabmix.changeCode(window.SessionWindowUI ?? window, "_undoCloseTab", window.SessionWindowUI ? { sandbox } : undefined)
-				._replace(
-					window.SessionWindowUI
-						? /tab\s*=\s*lazy\.SessionStore\.undoCloseTab\([\s\S]*?\);\s*tabsRemoved\s*=\s*true;/
-						: /tab = SessionStore\.undoCloseTab.*\n.*true;/,
-					`tab = TMP_ClosedTabs._undoCloseTab(
-            ${window.Tabmix.isVersion(1170) ? "sourceWindow" : "window"},
-            index,
-            "original",
-            !tab,
-            !tab ? undefined : null,
-            tabsToRemove.length > 1
-          );`
-				)
-				.toCode();
-		}
-		Piggyback.revert('TabView', window.SessionWindowUI ?? window, 'undoCloseTab');
 		Piggyback.revert('TabView', gBrowser, 'updateTitlebar');
 		Piggyback.revert('TabView', gBrowser, 'explicitUnloadTabs');
 
@@ -792,7 +746,8 @@ this.TabView = {
 	},
 
 	// Cleans up the tab view after undo close tab.
-	afterUndoCloseTab: function() {
+	afterUndoCloseTab: function(blankTabToRemove) {
+		if(blankTabToRemove?._tabViewTabItem) { delete blankTabToRemove._tabViewTabItem.isRemovedAfterRestore; }
 		if(this._window) {
 			this._window[objName].UI.restoredClosedTab = false;
 		}
