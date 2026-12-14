@@ -259,6 +259,7 @@ this.PinnedItems = {
 
 		let icon = this.icons.get(tab);
 		if(icon) {
+			if(Search.matches.has(icon)) { Search.onUnmatch(icon); }
 			this.icons.delete(tab);
 			this.destroy(icon);
 			this.updateTray();

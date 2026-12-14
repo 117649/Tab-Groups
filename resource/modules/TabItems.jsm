@@ -522,14 +522,7 @@ this.TabItem.prototype = {
 		}
 
 		gBrowser.removeTab(this.tab);
-		let tabClosed = !this.tab;
-
-		if(tabClosed) {
-			this._sendToSubscribers("tabRemoved", this);
-		}
-
-		// No need to explicitly delete the tab data, becasue sessionstore data associated with the tab will automatically go away
-		return tabClosed;
+		return !this.tab;
 	},
 
 	// Adds the specified CSS class to this item's container DOM element.
@@ -1467,7 +1460,7 @@ this.TabItems = {
 		this._queuedCachedThumbs.delete(item);
 		FavIcons.forgetItem(item);
 
-		// The Search module needs a little help with this.
+		if(Search.matches.has(item)) { Search.onUnmatch(item); }
 		if(Search._activeTab == item) {
 			Search._activeTab = null;
 		}

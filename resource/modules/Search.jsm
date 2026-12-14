@@ -69,14 +69,6 @@ this.TabMatcher = function(term) {
 	this.promises.push(PinnedItems.flushUpdates());
 	this.promises.push(TabItems.flushLabelsUpdates());
 	this.ready = Promise.all(this.promises);
-
-	this.tabs = [];
-	for(let appItem of PinnedItems) {
-		this.tabs.push(appItem);
-	}
-	for(let tabItem of TabItems) {
-		this.tabs.push(tabItem);
-	}
 };
 
 this.TabMatcher.prototype = {
@@ -138,6 +130,8 @@ this.TabMatcher.prototype = {
 		this.ready.then(() => {
 			if(this.cancelled) { return; }
 
+			// Tabs can close while their labels and icons are loading.
+			this.tabs = [...PinnedItems, ...TabItems];
 			handler.clearSearch();
 
 			let matches = this.matched();
@@ -727,14 +721,6 @@ this.Search = {
 	currentItem: null,
 	ordered: [],
 
-	handleSubscription: function(eventName, eventInfo) {
-		switch(eventName) {
-			case 'tabRemoved':
-				this.onUnmatch(eventInfo);
-				break;
-		}
-	},
-
 	focusItem: function(item) {
 		if(this.currentItem == item) { return; }
 
@@ -898,9 +884,6 @@ this.Search = {
 			}
 
 			this.matches.set(tabItem, item);
-			if(tabItem.isATabItem) {
-				tabItem.addSubscriber('tabRemoved', this);
-			}
 		}
 
 		if(group.tabContainer != item.container.parentNode) {
@@ -933,9 +916,6 @@ this.Search = {
 			this.ordered = this.ordered.filter(result => result != item);
 			if(this.currentItem == item) {
 				this.focusItem(this.ordered[0] || null);
-			}
-			if(tabItem.isATabItem) {
-				tabItem.removeSubscriber('tabRemoved', this);
 			}
 
 			if(!parent) {
@@ -993,6 +973,7 @@ this.Search = {
 			for(let tab of this.matches.keys()) {
 				this.onUnmatch(tab);
 			}
+			this._lastSearch?.cancel();
 			this._lastSearch = null;
 			this.searchquery.value = "";
 

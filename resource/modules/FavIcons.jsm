@@ -62,16 +62,14 @@ this.FavIcons = {
 		callback(tabImage);
 	},
 
-	// Retrieves the favicon for tab containg a http(s) document.
+	// Look up a cached icon only while the tab is still showing this page.
 	_getFavIconForHttpDocument: function(tab, callback) {
 		let {currentURI} = tab.linkedBrowser;
-		this._favIconService.getFaviconURLForPage(currentURI, (uri) => {
-			if(uri) {
-				let icon = this._favIconService.getFaviconLinkForIcon(uri).spec;
-				callback(icon);
-			} else {
-				callback(null);
-			}
+		this._favIconService.getFaviconForPage(currentURI).catch(() => null).then(favicon => {
+			if(tab.closing || !tab.linkedBrowser) { callback(null); }
+			else if(tab.image) { this._getFavIconFromTabImage(tab, callback); }
+			else if(tab.linkedBrowser.currentURI?.equals(currentURI)) { callback(favicon?.dataURI?.spec ?? null); }
+			else { callback(null); }
 		});
 	},
 
