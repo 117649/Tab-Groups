@@ -42,7 +42,7 @@ this.SessionState = (() => {
 			try { tabGroupId = JSON.parse(tab.extData[Storage.kTabIdentifier]).groupID; }
 			catch(ex) {}
 			if(tabGroupId) {
-				if(!activeGroupId || tabGroupId != activeGroupId) { return false; }
+				if(activeGroupId && tabGroupId != activeGroupId) { return false; }
 				tab.hidden = false;
 			}
 		}
@@ -52,14 +52,19 @@ this.SessionState = (() => {
 
 	function removeTab(tab, tabs, win) {
 		let index = tabs.indexOf(tab);
-		if(win && index < win.selected) { win.selected--; }
+		if(win && (index + 1 < win.selected || win.selected == tabs.length)) { win.selected = Math.max(1, win.selected - 1); }
 		tabs.splice(index, 1);
 	}
 
 	function eraseWindow(win) {
 		let activeGroupId;
 		if(win.extData) {
-			try { activeGroupId = JSON.parse(win.extData[Storage.kGroupsIdentifier]).activeGroupId; }
+			try {
+				let id = JSON.parse(win.extData[Storage.kGroupsIdentifier]).activeGroupId;
+				if(Number.isSafeInteger(id) && id > 0 && (!win.extData[Storage.kGroupIdentifier] || JSON.parse(win.extData[Storage.kGroupIdentifier])[id])) {
+					activeGroupId = id;
+				}
+			}
 			catch(ex) {}
 			delete win.extData[Storage.kGroupsIdentifier];
 			delete win.extData[Storage.kGroupIdentifier];
@@ -78,19 +83,31 @@ this.SessionState = (() => {
 	}
 
 	return {
+		historyIndex: function(tab) {
+			let length = Array.isArray(tab.entries) ? tab.entries.length : 0;
+			return Number.isInteger(tab.index) && tab.index ? Math.min(length, Math.max(1, tab.index)) : length;
+		},
+
+		activeEntry: function(tab) {
+			let entry = tab.entries?.[this.historyIndex(tab) - 1];
+			return typeof entry?.url == "string" && entry.url ? entry : null;
+		},
+
 		createBackup: function(state, includeAll) {
 			let errors = [];
-			if(includeAll) { return { state: clone(state), errors }; }
+			if(includeAll) { return { state: clone(publicSession(state)), errors }; }
+			let open = publicSession(state, false);
 			let save = { version: [ objName, 1 ], session: clone(state.session), windows: [] };
+			if(open.selectedWindow) { save.selectedWindow = open.selectedWindow; }
 			if("maxSplitViewId" in state) { save.maxSplitViewId = state.maxSplitViewId; }
-			for(let win of state.windows || []) {
+			for(let win of open.windows) {
 				let winData = { selected: 0, tabs: [], extData: {} };
 				for(let property of [ "splitViews", "groups", "width", "height", "screenX", "screenY", "sizemode", "sizemodeBeforeMinimized" ]) {
 					if(property in win) { winData[property] = clone(win[property]); }
 				}
 				for(let [index, tab] of (win.tabs || []).entries()) {
 					try {
-						let current = tab.entries[tab.index -1];
+						let current = this.activeEntry(tab);
 						let saveTab = {
 							entries: [ { url: current.url, title: current.title, charset: current.charset, ID: current.ID, persist: current.persist } ],
 							lastAccessed: "0",
@@ -156,13 +173,19 @@ this.SessionState = (() => {
 			return state;
 		},
 
-		prepareImport: function(rows, groupItems, ids = {}) {
-			let importGroups = rows.flatMap(item => item.groups || []).filter(item => item.checked !== false);
+		isImportGroup: group => !group.parent._window.isPrivate && group.checked !== false && group.tabs.some(tab => tab.checked),
+
+		prepareImport: function(rows, destination, groupItems, ids = {}) {
+			let importGroups = rows.flatMap(item => item._window?.isPrivate ? [] : item.groups || []).filter(this.isImportGroup);
 			if(!importGroups.length) { return null; }
-			groupItems = clone(groupItems || {});
-			if(!groupItems.nextID) { groupItems.nextID = 1; }
-			if(!groupItems.totalNumber) { groupItems.totalNumber = 0; }
-			let tabs = [], groups = [], selectedByWindow = new Map();
+			groupItems = clone(groupItems);
+			let keys = Object.keys(destination);
+			if(!Number.isSafeInteger(groupItems.nextID) || groupItems.nextID < 1) { groupItems.nextID = 1; }
+			for(let id of keys) {
+				if(Number.isSafeInteger(+id)) { groupItems.nextID = Math.max(groupItems.nextID, +id + 1); }
+			}
+			groupItems.totalNumber = keys.length;
+			let tabs = [], groups = [], groupCounts = new Map(), selectedByWindow = new Map();
 			for(let group of importGroups) {
 				let groupID;
 				if(!group.pinned) {
@@ -179,7 +202,13 @@ this.SessionState = (() => {
 					if(!item.checked) { continue; }
 					let tab = clone(item._tab);
 					if(group.pinned) { tab.pinned = true; tab.hidden = false; }
-					else { delete tab.pinned; tab.hidden = true; tab._tabData = tab._tabData || {}; tab._tabData.groupID = groupID; }
+					else {
+						delete tab.pinned;
+						tab.hidden = true;
+						tab._tabData = tab._tabData || {};
+						tab._tabData.groupID = groupID;
+						groupCounts.set(groupID, (groupCounts.get(groupID) || 0) + 1);
+					}
 					tabs.push(tab);
 					selected.set(item._tab, tab);
 				}
@@ -216,7 +245,7 @@ this.SessionState = (() => {
 				tab.extData[Storage.kTabIdentifier] = JSON.stringify(tab._tabData);
 				delete tab._tabData;
 			}
-			return { windowState, groups, groupItems: { nextID: groupItems.nextID, activeGroupId: groupItems.activeGroupId || null, totalNumber: groupItems.totalNumber } };
+			return { windowState, groups, groupItems, groupCounts };
 		},
 
 		removeTabGroups: function(state) {

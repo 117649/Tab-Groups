@@ -74,7 +74,7 @@ this.paneSession = {
 						break;
 
 					case this.importBtn:
-						this.importSelected();
+						this.importSelected().catch(Cu.reportError);
 						break;
 
 					case this.clearBtn1:
@@ -83,40 +83,9 @@ this.paneSession = {
 						this.clearData();
 						break;
 
-					case this.restoreHereBtn: {
-						let savedGroups = Array.isArray(this.State.savedGroups) && JSON.parse(JSON.stringify(this.State.savedGroups));
-						let topic = "sessionstore-browser-state-restored";
-						let observer;
-						let tabGroups = [];
-						try {
-							if(savedGroups) {
-								Windows.callOnAll(win => {
-									for(let group of win.gBrowser?.tabGroups || []) {
-										if(group.saveOnWindowClose) {
-											tabGroups.push(group);
-											group.saveOnWindowClose = false;
-										}
-									}
-								}, 'navigator:browser', null, true);
-								observer = () => {
-									Observers.remove(observer, topic);
-									let ids = new Set();
-									Windows.callOnAll(win => {
-										for(let group of win.gBrowser?.tabGroups || []) { ids.add(group.id); }
-									}, 'navigator:browser', null, true);
-									Storage._scope.SessionStore.savedGroups.splice(0, Infinity, ...savedGroups.filter(group => !ids.has(group.id)));
-								};
-								Observers.add(observer, topic);
-							}
-							Storage._scope.SessionStore.setBrowserState(JSON.stringify(this.State));
-						}
-						catch(ex) {
-							if(observer) { Observers.remove(observer, topic); }
-							for(let group of tabGroups) { group.saveOnWindowClose = true; }
-							throw ex;
-						}
+					case this.restoreHereBtn:
+						Storage.restore(this.State).catch(Cu.reportError);
 						break;
-					}
 
 					case this.restoreInNewBtn:
 						this.restoreInNewWindow().catch(Cu.reportError);
@@ -192,14 +161,11 @@ this.paneSession = {
 
 	backup: function() {
 		controllers.showFilePicker(Ci.nsIFilePicker.modeSave, this.filestrings.manual, async (aFile) => {
-			let backup = SessionState.createBackup(SessionStore.getCurrentState(true), this.alldata);
-			for(let error of backup.errors) { Cu.reportError(error); }
-
 			try {
-				await window.IOUtils.writeJSON(aFile.path, backup.state, aFile.path.endsWith(".jsonlz4") ? {
-					tmpPath: aFile.path.replace(".jsonlz4",".tmp"),
-					compress: true,
-				} : undefined);
+				let backup = SessionState.createBackup(SessionStore.getCurrentState(true), this.alldata);
+				if(backup.errors.length) { throw backup.errors[0]; }
+				if(!backup.state.windows.length) { throw new Error("No public windows to back up"); }
+				await window.IOUtils.writeJSON(aFile.path, backup.state, backupOptions(aFile.path));
 				// Load the newly created file in the Restore Tab Groups block,
 				// so that the user can confirm all the tabs and groups were backed up properly.
 				// We read from the newly created file so that we're sure to show the info that was actually saved,
@@ -302,9 +268,13 @@ this.paneSession = {
 		if(exn) { Cu.reportError(exn); }
 	},
 
+	readBackup: function(path) {
+		return window.IOUtils.readJSON(path, /\.(?:bak|json)lz4(?:-\d+)?$/i.test(path) ? { decompress: true, decrypt: 'sessionstore' } : null);
+	},
+
 	checkRecoveryFile: async function(aQuickaccess, aPath, aName, aWhere) {
 		try {
-			let state = await window.IOUtils.readJSON(aPath, (aPath.includes(".jsonlz4") || aPath.includes(".baklz4")) ? { decompress: true } : null);
+			let state = await this.readBackup(aPath);
 			this.verifyState(aQuickaccess, state, aPath, aName, aWhere);
 		}
 		catch(ex) {
@@ -314,10 +284,9 @@ this.paneSession = {
 
 	checkTabMixPlusFile: function(aQuickaccess, aFile) {
 		let tmpDATASource;
-
+		try { tmpDATASource = this.TabmixSessionManager.DATASource; }
+		catch(ex) { Cu.reportError(ex); return; }
 		try {
-			tmpDATASource = this.TabmixSessionManager.DATASource;
-
 			let path = window.PathUtils.toFileURI(aFile);
 			this.TabmixSessionManager.DATASource = this.RDFService.GetDataSourceBlocking(path);
 
@@ -335,9 +304,8 @@ this.paneSession = {
 		}
 		// Always make sure we restore TMP's current session state if there's one.
 		finally {
-			if(tmpDATASource) {
-				this.TabmixSessionManager.DATASource = tmpDATASource;
-			}
+			try { this.TabmixSessionManager.DATASource = tmpDATASource; }
+			catch(ex) { Cu.reportError(ex); }
 		}
 	},
 
@@ -420,32 +388,50 @@ this.paneSession = {
 		this.importfinishedNotice.hidden = true;
 		this.manualAction = aManualAction;
 
-		let tmpDATASource;
 		try {
+			let state;
 			if(aSpecial == 'tabMixPlus') {
-				tmpDATASource = this.TabmixSessionManager.DATASource;
-				this.TabmixSessionManager.DATASource = this.RDFService.GetDataSourceBlocking(aFile.path);
-
-				let state = this.getStateForTabMixPlusData(aFile.session);
-				if(!Array.isArray(state?.windows)) { throw new Error("Invalid session state"); }
-				this.State = JSON.parse(JSON.stringify(state));
-				this.readState(state);
-				return;
-			}
-
-			let p = aFile.path || aFile;
-			let state = await window.IOUtils.readJSON(p, p.match(".(bak|json)lz4")?.[0] ? { decompress: true } : null);
-			if(this._loadSessionFile != load) { return; }
-			if(!Array.isArray(state?.windows)) { throw new Error("Invalid session state"); }
-			let LOCAL_PROTOCOLS = ["chrome:", "about:", "resource:", "data:"];
-			await Promise.allSettled(state.windows.flatMap(w => w?.tabs || []).map(async tabData => {
-				if (tabData?.image && !LOCAL_PROTOCOLS.some(protocol => tabData?.image.startsWith(protocol))){
-					try {
-						tabData.image = (await PlacesUtils.favicons.getFaviconForPage(PlacesUtils.toURI(tabData.entries[0].url))).dataURI.spec;
-					} catch (ex) {
-						Cu.reportError(ex);
-					}
+				let tmpDATASource = this.TabmixSessionManager.DATASource;
+				try {
+					this.TabmixSessionManager.DATASource = this.RDFService.GetDataSourceBlocking(aFile.path);
+					state = this.getStateForTabMixPlusData(aFile.session);
+				} finally {
+					this.TabmixSessionManager.DATASource = tmpDATASource;
 				}
+			} else {
+				state = await this.readBackup(aFile.path || aFile);
+			}
+			if(this._loadSessionFile != load) { return; }
+			Storage.validateSession(state);
+			state = publicSession(state);
+			if(!state.windows.length) { throw new Error("No public windows to restore"); }
+			// Firefox accepts only local tab icons. Use the active page's cached data without fetching remote icons.
+			let icons = new Map();
+			function localIcon(image) {
+				return typeof image == "string" && /^(chrome|about|resource|data):.+/.test(image);
+			}
+			function prepareTab(tab) {
+				tab.index = SessionState.historyIndex(tab);
+				if(!("image" in tab) || localIcon(tab.image)) { return; }
+				delete tab.image;
+				let url = tab.entries?.[tab.index - 1]?.url;
+				if(!url) { return; }
+				if(!icons.has(url)) { icons.set(url, []); }
+				icons.get(url).push(tab);
+			}
+			function prepareClosed(closed) {
+				if(closed.state && !localIcon(closed.image)) { delete closed.image; }
+				prepareTab(closed.state || closed);
+			}
+			for(let win of state.windows.concat(state._closedWindows || [])) {
+				win.tabs.forEach(prepareTab);
+				win._closedTabs?.forEach(prepareClosed);
+				for(let group of win.closedGroups || []) { group.tabs.forEach(prepareClosed); }
+			}
+			for(let group of state.savedGroups || []) { group.tabs.forEach(prepareClosed); }
+			await Promise.allSettled(Array.from(icons, async ([url, tabs]) => {
+				let icon = (await PlacesUtils.favicons.getFaviconForPage(PlacesUtils.toURI(url)))?.dataURI?.spec;
+				if(localIcon(icon)) { for(let tab of tabs) { tab.image = icon; } }
 			}));
 			if(this._loadSessionFile != load) { return; }
 			this.State = JSON.parse(JSON.stringify(state));
@@ -456,24 +442,19 @@ this.paneSession = {
 			Cu.reportError(ex);
 			this.invalidNotice.hidden = false;
 		}
-		// Always make sure we restore TMP's current session state if there's one.
-		finally {
-			if(tmpDATASource) {
-				this.TabmixSessionManager.DATASource = tmpDATASource;
-			}
-		}
 	},
 
 	readState: function(state) {
 		let pinnedGroupIdx = 0;
 		let tabGroupIdx = 0;
 		let windowIdx = 0;
+		let incomplete = false;
 		let windowStrings = new window.Localization(["browser/aboutSessionRestore.ftl"], true);
 
 		treeView.data = [];
 		for(let win of state.windows) {
 			++windowIdx;
-			if(!win.tabs) { continue; }
+			if(!win.tabs?.length) { incomplete = true; continue; }
 			let windowData = {
 				label: windowStrings.formatValueSync("restore-page-window-label", { windowNumber: windowIdx }),
 				open: true,
@@ -513,8 +494,11 @@ this.paneSession = {
 			let pinned = [];
 			let tabs = [];
 			for(let tab of win.tabs) {
+				let entry = SessionState.activeEntry(tab);
+				if(!entry) { incomplete = true; continue; }
+				let item = { label: entry.title || entry.url, checked: this.manualAction, src: tab.image || null, _tab: tab };
 				if(tab.pinned) {
-					pinned.push(tab);
+					pinned.push(item);
 				} else {
 					try {
 						tab._tabData = JSON.parse(tab.extData[Storage.kTabIdentifier]);
@@ -531,7 +515,7 @@ this.paneSession = {
 						// as that's the most likely case, or at least the most logical step to take in their case.
 						tab._tabData = { groupID: activeGroupId };
 					}
-					tabs.push(tab);
+					tabs.push(item);
 				}
 			}
 
@@ -541,19 +525,13 @@ this.paneSession = {
 					[ '$idx', ++pinnedGroupIdx ],
 					[ '$tabs', pinned.length ]
 				], pinned.length);
-				let groupData = this.createGroupItem(pinnedGroupIdx, label, null, windowData);
-				for(let tab of pinned) {
-					this.createTabItem(groupData, tab);
-				}
-				windowData.groups.push(groupData);
+				windowData.groups.push(this.createGroupItem(pinnedGroupIdx, label, null, windowData, pinned));
 			}
 
 			// now divide the existing tab data into their own groups
 			if(tabs.length) {
 				for(let groupId in groups) {
-					let groupTabs = tabs.filter(function(tab) {
-						return !tab.pinned && tab._tabData.groupID == groupId;
-					});
+					let groupTabs = tabs.filter(item => item._tab._tabData.groupID == groupId);
 					// we only show group items for groups that actually have tabs
 					if(groupTabs.length) {
 						++tabGroupIdx;
@@ -570,11 +548,7 @@ this.paneSession = {
 								[ '$tabs', groupTabs.length ]
 							], groupTabs.length);
 						}
-						let groupData = this.createGroupItem(tabGroupIdx, label, group, windowData);
-						for(let tab of groupTabs) {
-							this.createTabItem(groupData, tab);
-						}
-						windowData.groups.push(groupData);
+						windowData.groups.push(this.createGroupItem(tabGroupIdx, label, group, windowData, groupTabs));
 					}
 				}
 			}
@@ -591,8 +565,8 @@ this.paneSession = {
 			this.invalidNotice.hidden = true;
 			this.tabList.hidden = false;
 			this.importBtn.hidden = false;
-			this.restoreHereBtn.hidden = false;
-			this.restoreInNewBtn.hidden = false;
+			this.restoreHereBtn.hidden = incomplete;
+			this.restoreInNewBtn.hidden = incomplete;
 			this.tabList.view = treeView;
 			this.tabList.view.selection.select(0);
 			if(this.manualAction) {
@@ -610,13 +584,13 @@ this.paneSession = {
 		this.importfinishedNotice.hidden = true;
 	},
 
-	createGroupItem: function(aIdx, aLabel, aGroup, aWindowData) {
+	createGroupItem: function(aIdx, aLabel, aGroup, aWindowData, tabs) {
 		let group = {
 			label: aLabel,
 			open: true,
 			checked: this.manualAction,
 			ix: aIdx,
-			tabs: [],
+			tabs,
 			parent: aWindowData
 		};
 		if(!aGroup) {
@@ -624,63 +598,87 @@ this.paneSession = {
 		} else {
 			group._group = aGroup;
 		}
+		for(let item of tabs) { item.parent = group; }
 		return group;
-	},
-
-	createTabItem: function(groupData, tab) {
-		let entry = tab.entries && tab.entries[tab.index -1];
-		if(!entry) { return; }
-
-		let iconURL = tab.image || null;
-		// don't initiate a connection just to fetch a favicon (see bug 462863)
-		if(/^https?:/.test(iconURL)) {
-			iconURL = "moz-anno:favicon:" + iconURL;
-		}
-		groupData.tabs.push({
-			label: entry.title || entry.url,
-			checked: this.manualAction,
-			src: iconURL,
-			_tab: tab,
-			parent: groupData
-		});
 	},
 
 	sessionIds: function() {
 		return { nextSplitViewId: typeof Storage._scope.SessionStore.getNextSplitViewId == "function" ? () => Storage._scope.SessionStore.getNextSplitViewId() : null, nextNativeGroupId: () => Services.uuid.generateUUID().toString() };
 	},
 
-	importSelected: function() {
-		if(!treeView.data.some(item => item.groups?.some(group => group.checked !== false))) { return; }
-
-		// first make sure the TabView frame isn't initialized, we don't want it interfering
-		gWindow[objName].TabView._deinitFrame();
-
-		// If TMP is initialized, it could reverse the order of the imported tabs, we flip its preference temporarily to make sure it doesn't.
-		let restoreTMP = Prefs.openTabNext;
-		if(restoreTMP) {
-			Prefs.openTabNext = false;
-		}
-
-		let oldGroupItemData;
+	importSelected: async function() {
+		if(!treeView.data.some(item => item.groups?.some(SessionState.isImportGroup))) { return; }
+		let win = gWindow, load = this._loadSessionFile;
+		let view = win[objName].TabView;
+		let previous = new Map(), writes = new Map();
+		let initial = new Set(win.gBrowser.tabs);
+		view._deinitFrame();
 		try {
-			// initialize window if necessary, just in case
-			Storage._scope.SessionStore.ensureInitialized(gWindow);
-			oldGroupItemData = Storage.readGroupItemData(gWindow);
-			let plan = SessionState.prepareImport(treeView.data, Storage.readGroupItemsData(gWindow), this.sessionIds());
+			SessionStore.ensureInitialized(win);
+			for(let key of [Storage.kGroupIdentifier, Storage.kGroupsIdentifier]) {
+				previous.set(key, SessionStore.getCustomWindowValue(win, key));
+			}
+			let groups = JSON.parse(previous.get(Storage.kGroupIdentifier) || "{}");
+			let items = JSON.parse(previous.get(Storage.kGroupsIdentifier) || "{}");
+			if(!Storage.isRecord(groups) || !Storage.isRecord(items)) {
+				throw new Error("Invalid destination group metadata");
+			}
+			let plan = SessionState.prepareImport(treeView.data, groups, items, this.sessionIds());
+			if(plan.groups.length) {
+				for(let group of plan.groups) { groups[group.id] = group; }
+				writes.set(Storage.kGroupIdentifier, JSON.stringify(groups));
+				writes.set(Storage.kGroupsIdentifier, JSON.stringify(plan.groupItems));
+			}
+			for(let [key, value] of writes) {
+				SessionStore.setCustomWindowValue(win, key, value);
+				if(SessionStore.getCustomWindowValue(win, key) !== value) { throw new Error("Failed to save " + key); }
+			}
 
-			for(let group of plan.groups) { Storage.saveGroupItem(gWindow, group); }
-
-			Storage._scope.SessionStore.setWindowState(gWindow, { windows: [ plan.windowState ] }, false);
-			Storage.saveGroupItemsData(gWindow, plan.groupItems);
+			let restoreTMP = Prefs.openTabNext;
+			let pending, remaining = plan.windowState.tabs.length;
+			try {
+				if(restoreTMP) { Prefs.openTabNext = false; }
+				pending = Storage.restore({ windows: [plan.windowState] }, win, false);
+			}
+			finally {
+				if(restoreTMP) { Prefs.openTabNext = true; }
+			}
+			await pending;
+			// Firefox can reorder tabs. Match new arrivals against the planned count for each group.
+			for(let tab of win.gBrowser.tabs) {
+				if(initial.has(tab)) { continue; }
+				remaining--;
+				if(tab.pinned) { continue; }
+				let id = Storage.getTabData(tab)?.groupID;
+				let count = plan.groupCounts.get(id);
+				if(!count) { throw new Error("Unexpected imported tab group"); }
+				plan.groupCounts.set(id, count - 1);
+			}
+			if(remaining) { throw new Error("Unexpected imported tab count"); }
+			if(plan.groups.length) {
+				let saved = Storage.readGroupItemData(win);
+				let items = Storage.readGroupItemsData(win);
+				if(!(items?.nextID >= plan.groupItems.nextID) || plan.groups.some(group => !saved?.[group.id] || plan.groupCounts.get(group.id))) {
+					throw new Error("Missing imported group metadata");
+				}
+			}
 		}
 		catch(ex) {
-			if(oldGroupItemData !== undefined) { Storage.saveData(gWindow, Storage.kGroupIdentifier, oldGroupItemData); }
-			gWindow[objName].TabView._initFrame();
+			// Never orphan tabs after a partial restore, or overwrite another writer's changes.
+			if(!win.closed && !Array.from(win.gBrowser.tabs).some(tab => !initial.has(tab))) {
+				for(let [key, value] of writes) {
+					try {
+						if(SessionStore.getCustomWindowValue(win, key) !== value) { continue; }
+						if(previous.get(key)) { SessionStore.setCustomWindowValue(win, key, previous.get(key)); }
+						else { SessionStore.deleteCustomWindowValue(win, key); }
+					}
+					catch(error) { Cu.reportError(error); }
+				}
+			}
+			if(!win.closed) { view._initFrame(); }
 			throw ex;
 		}
-		finally {
-			if(restoreTMP) { Prefs.openTabNext = true; }
-		}
+		if(window.closed || this._loadSessionFile != load) { return; }
 
 		this.autoloadedNotice.hidden = true;
 		this.invalidNotice.hidden = true;
@@ -694,8 +692,15 @@ this.paneSession = {
 
 	restoreInNewWindow: async function() {
 		let openerWindow = gWindow;
-		let win = await ChromeUtils.importESModule("resource:///modules/BrowserWindowTracker.sys.mjs").BrowserWindowTracker.promiseOpenWindow({ openerWindow, private: PrivateBrowsing.isPrivate(openerWindow) });
-		Storage._scope.SessionStore.setWindowState(win, SessionState.prepareRestore(this.State, this.sessionIds()), true);
+		Storage.validateSession(this.State);
+		let state = SessionState.prepareRestore(this.State, this.sessionIds());
+		let { BrowserWindowTracker } = ChromeUtils.importESModule("resource:///modules/BrowserWindowTracker.sys.mjs");
+		let isPrivate = PrivateBrowsing.isPrivate(openerWindow);
+		if(!state.windows.some(w => Storage.matchesWindow(w, { isPrivate }))) {
+			throw new Error("No compatible destination window for this session");
+		}
+		let win = await BrowserWindowTracker.promiseOpenWindow({ openerWindow, private: isPrivate });
+		await Storage.restore(state, win);
 
 		this.autoloadedNotice.hidden = true;
 		this.invalidNotice.hidden = true;
@@ -744,53 +749,12 @@ this.paneSession = {
 
 			case '3':
 				Timers.cancel('resetClear');
-
-				let state = SessionStore.getBrowserState();
+				setAttribute(this.clearChecklist, 'phase', '1');
 				try {
-					state = JSON.parse(state);
+					let state = SessionState.removeTabGroups(JSON.parse(SessionStore.getBrowserState()));
+					return Storage.restore(state).catch(Cu.reportError);
 				}
-				catch(ex) {
-					Cu.reportError(ex);
-					return;
-				}
-				state = SessionState.removeTabGroups(state);
-				// SessionStore.savedGroups exposes the live internal array, so scrub it before restoring the transformed browser state.
-				for(let group of SessionStore.savedGroups || []) {
-					for(let closed of group.tabs || []) {
-						let tab = closed.state || closed;
-						if(tab.extData) { delete tab.extData[Storage.kTabIdentifier]; }
-					}
-				}
-				state = JSON.stringify(state);
-				// The current window can't be closed, otherwise the new session data for other opened windows wouldn't be properly saved.
-				// (http://mxr.mozilla.org/mozilla-central/source/browser/components/sessionstore/SessionStore.jsm -> SessionStoreInternal.setBrowserState())
-				// Instead, we'll force an unloaded state of all tabs, since they will be forced to reload when reselected (we don't do this, SessionRestore does).
-				for(let tab of gWindow.gBrowser.tabs) {
-					if(!tab.pinned) {
-						let browser = tab.linkedBrowser;
-						// Browser freezes when trying to load a uri into a locked tab with TMP enabled;
-						// see http://tabmixplus.org/forum/viewtopic.php?f=2&t=19506&sid=84a9d8b600b8df0b83196f70e547a75e&p=70286#p70286
-						if(gWindow.Tabmix) {
-							browser.tabmix_allowLoad = true;
-						}
-						browser.loadURI("about:blank",{triggeringPrincipal: browser.contentPrincipal});
-					}
-				}
-
-				let wins = [];
-				Windows.callOnAll(function(win) {
-					// don't close the current window
-					if(win != gWindow) {
-						wins.unshift(win);
-					}
-				}, 'navigator:browser');
-
-				// close all windows including the current one, otherwise its tabs would technically be "pending" even though their contents were already loaded
-				for(let win of wins) {
-					win.close();
-				}
-
-				SessionStore.setBrowserState(state);
+				catch(ex) { Cu.reportError(ex); }
 				break;
 		}
 	},

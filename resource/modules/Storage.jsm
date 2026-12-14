@@ -13,6 +13,125 @@ this.Storage = {
 	_migrationScope: null,
 	_scope: null,
 
+	isRecord: value => value && typeof value == "object" && !Array.isArray(value),
+
+	// setBrowserState closes other windows before iterating closed tabs and groups.
+	validateSession: function(state) {
+		let record = this.isRecord;
+		let list = (value, valid = record) => value == null || (Array.isArray(value) && value.every(valid));
+		let tab = t => record(t) && (!t.extData || record(t.extData)) && list(t.entries, entry => typeof entry?.url == "string" && entry.url);
+		let closed = item => record(item) && (item.state ? tab(item.state) : Array.isArray(item.entries) && tab(item));
+		let group = g => record(g) && Array.isArray(g.tabs) && g.tabs.every(closed) && list(g.splitViews);
+		let windowState = w => record(w) && Array.isArray(w.tabs) && w.tabs.every(tab) && (!w.args || record(w.args))
+			&& (!w.extData || record(w.extData)) && list(w._closedTabs, closed) && list(w.closedGroups, group)
+			&& list(w.groups) && list(w.splitViews) && list(w.cookies);
+		if(!Array.isArray(state?.windows) || !state.windows.every(windowState) || !list(state._closedWindows, windowState)
+		|| !list(state.savedGroups, group) || !list(state.cookies)) {
+			throw new Error("Invalid session state");
+		}
+		for(let key of ["lastSessionState", "deferredInitialState"]) {
+			if(state[key] != null) { this.validateSession(state[key]); }
+		}
+	},
+
+	matchesWindow: function(win, current) {
+		let args = current.args ?? {}, previous = win.args ?? {};
+		return ["isPrivate", "isPopup", "isTaskbarTab"].every(key => !!win[key] == !!current[key])
+			&& Object.keys(args).length == Object.keys(previous).length
+			&& Object.entries(args).every(([key, value]) => previous[key] == value);
+	},
+
+	// Firefox submits the restore synchronously but applies tabs and window metadata later.
+	restore: async function(state, win, overwrite = true) {
+		this.validateSession(state);
+		let browser = !win;
+		if(browser) {
+			let { BrowserWindowTracker } = ChromeUtils.importESModule("resource:///modules/BrowserWindowTracker.sys.mjs");
+			win = BrowserWindowTracker.getTopWindow({ allowPopups: true });
+		}
+		let current = this.readWindowState(win).windows[0];
+		if(!state.windows.length || state.windows.some(w => !w.tabs.length || (w.isAIWindow && !w.tabs[w.selected - 1]))) {
+			throw new Error("No tabs to restore");
+		}
+		if(overwrite) {
+			let windows = state.windows.slice();
+			let first = windows.findIndex(w => this.matchesWindow(w, current));
+			if(first < 0) { throw new Error("No compatible destination window for this session"); }
+			let selected = windows[state.selectedWindow - 1];
+			windows.unshift(...windows.splice(first, 1));
+			state = { ...state, windows, selectedWindow: windows.indexOf(selected) + 1 };
+		} else {
+			// SessionStore replaces closed group history even when it appends the new tabs.
+			for(let key of ["closedGroups", "lastClosedTabGroupId", "_lastClosedTabGroupCount"]) {
+				if(key in current) { state.windows[0][key] = current[key]; }
+			}
+		}
+
+		let topic = "sessionstore-browser-state-restored";
+		let expected = state.windows[0].tabs.length + (overwrite ? 0 : win.gBrowser.tabs.length);
+		if(this._cancelRestore || current.busy) { throw new Error("A session restore is already in progress"); }
+		let saved = browser && Array.isArray(state.savedGroups) && JSON.parse(JSON.stringify(state.savedGroups));
+		let changed = [];
+		let timer, started = false, restored = false;
+		let start = () => {
+			if(started) { this._cancelRestore(); }
+			started = true;
+		};
+		let finish, complete, cancel;
+		let cleanup = () => {
+			if(this._cancelRestore !== cancel) { return; }
+			delete this._cancelRestore;
+			if(browser) { Observers.remove(complete, topic); }
+			win.clearTimeout(timer);
+			win.removeEventListener("SSWindowRestoring", start);
+			win.removeEventListener("SSWindowRestored", finish);
+			win.removeEventListener("unload", cancel);
+			for(let group of changed) {
+				try { if(group.isConnected !== false) { group.saveOnWindowClose = true; } }
+				catch(ex) { Cu.reportError(ex); }
+			}
+		};
+		try {
+			await new Promise((resolve, reject) => {
+				cancel = this._cancelRestore = () => {
+					cleanup();
+					reject(new Error("Session restore did not complete"));
+				};
+				finish = () => {
+					if(!started || win.gBrowser.tabs.length != expected) { cancel(); return; }
+					restored = true;
+					if(!browser) { resolve(); }
+				};
+				complete = () => restored ? resolve() : cancel();
+				win.addEventListener("SSWindowRestoring", start);
+				win.addEventListener("SSWindowRestored", finish);
+				win.addEventListener("unload", cancel);
+				timer = win.setTimeout(cancel, 60000);
+				if(browser) { Observers.add(complete, topic); }
+				if(saved) {
+					Windows.callOnAll(w => {
+						for(let group of w.gBrowser?.tabGroups || []) {
+							if(group.saveOnWindowClose) {
+								changed.push(group);
+								group.saveOnWindowClose = false;
+							}
+						}
+					}, "navigator:browser", null, true);
+				}
+				let result = browser ? SessionStore.setBrowserState(JSON.stringify(state)) : SessionStore.setWindowState(win, state, overwrite);
+				Promise.resolve(result).catch(reject);
+			});
+			if(saved) {
+				let ids = new Set();
+				Windows.callOnAll(w => {
+					for(let group of w.gBrowser?.tabGroups || []) { ids.add(group.id); }
+				}, "navigator:browser", null, true);
+				SessionStore.savedGroups.splice(0, Infinity, ...saved.filter(group => !ids.has(group.id)));
+			}
+		}
+		finally { cleanup(); }
+	},
+
 	// Saves the data for a single tab.
 	saveTab: function(tab, data) {
 		SessionStore.setCustomTabValue(tab, this.kTabIdentifier, JSON.stringify(data));
@@ -67,16 +186,15 @@ this.Storage = {
 		return this.readData(win, this.kGroupIdentifier);
 	},
 
+	readWindowState: function(win) {
+		let data = SessionStore.getWindowState(win);
+		return typeof data == "string" ? JSON.parse(data) : data || undefined;
+	},
+
 	// Returns the current busyState for the given window.
 	readWindowBusyState: function(win) {
 		let state;
-
-		try {
-			let data = SessionStore.getWindowState(win);
-			if(data) {
-				state = typeof data == "string" ? JSON.parse(data) : data;
-			}
-		}
+		try { state = this.readWindowState(win); }
 		catch(ex) {}
 
 		return (state && state.windows[0].busy);
@@ -274,6 +392,7 @@ Modules.LOADMODULE = function() {
 
 Modules.UNLOADMODULE = function() {
 	Observers.remove(Storage._onManualRestore, "sessionstore-initiating-manual-restore");
+	Storage._cancelRestore?.();
 	Storage._restoreUndoCloseTab?.();
 	Windows.unregister(Storage._listenWindow, 'domwindowopened', 'navigator:browser');
 	Windows.callOnAll(Storage._unlistenWindow, 'navigator:browser', null, true);

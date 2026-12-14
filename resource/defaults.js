@@ -101,6 +101,43 @@ function stopAddon(window) {
 	removeObject(window);
 }
 
+// SessionStore can return live arrays. Exclude private windows before compact export loses their flags.
+function publicSession(state, includeAll = true) {
+	let visible = item => !item.isPrivate && !item.state?.isPrivate;
+	let hasPublicTabs = group => visible(group) && (!group.tabs?.length || group.tabs.some(visible));
+	function remap(items, selected, keep, length) {
+		return Math.min(items.slice(0, selected - 1).filter(keep).length + 1, length);
+	}
+	function withoutPrivateTabs(item) {
+		let result = { ...item };
+		if(item.tabs?.some(tab => !visible(tab))) {
+			result.tabs = item.tabs.filter(visible);
+			if(item.selected) { result.selected = remap(item.tabs, item.selected, visible, result.tabs.length); }
+		}
+		if(!includeAll) { delete result._closedTabs; delete result.closedGroups; return result; }
+		if(item._closedTabs) { result._closedTabs = item._closedTabs.filter(visible); }
+		if(item.closedGroups) { result.closedGroups = item.closedGroups.filter(hasPublicTabs).map(withoutPrivateTabs); }
+		return result;
+	}
+	let windows = state.windows.filter(hasPublicTabs).map(withoutPrivateTabs);
+	let result = includeAll ? { ...state, windows } : { windows };
+	if(state.selectedWindow) { result.selectedWindow = remap(state.windows, state.selectedWindow, hasPublicTabs, windows.length); }
+	if(!includeAll) { return result; }
+	if(state._closedWindows) { result._closedWindows = state._closedWindows.filter(hasPublicTabs).map(withoutPrivateTabs); }
+	if(state.savedGroups) { result.savedGroups = state.savedGroups.filter(hasPublicTabs).map(withoutPrivateTabs); }
+	for(let key of ["lastSessionState", "deferredInitialState"]) {
+		if(state[key]?.windows) { result[key] = publicSession(state[key]); }
+	}
+	return result;
+}
+
+function backupOptions(path) {
+	let compress = /\.jsonlz4$/i.test(path);
+	let encrypt = compress && Services.prefs.getBoolPref('browser.sessionstore.encryption.available', false)
+		&& Services.prefs.getBoolPref('browser.sessionstore.encryption.enabled', false);
+	return { tmpPath: path + ".tmp", compress, encrypt: encrypt ? 'sessionstore' : undefined };
+}
+
 // Don't rely on other modules being loaded here, make sure this can do the backup by itself.
 async function backupCurrentSession(prefixSeg = '-update.js-', timesuffix = null) {
 	let tmp = ChromeUtils.importESModule(Services.vc.compare(Services.appinfo.version, "156.0a1") < 0 ? "resource:///modules/sessionstore/SessionStore.sys.mjs" : "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs");
@@ -118,11 +155,9 @@ async function backupCurrentSession(prefixSeg = '-update.js-', timesuffix = null
 	let backupsDir = window.PathUtils.join(profileDir, "sessionstore-backups");
 	let filepath = window.PathUtils.join(backupsDir, filename);
 
-	let saveState = tmp.SessionStore.getCurrentState();
-	await window.IOUtils.writeJSON(filepath + '.jsonlz4', saveState, {
-		tmpPath: filepath + ".tmp",
-		compress: true,
-	});
+	let saveState = publicSession(tmp.SessionStore.getCurrentState());
+	if(!saveState.windows.length) { return; }
+	await window.IOUtils.writeJSON(filepath + '.jsonlz4', saveState, backupOptions(filepath + '.jsonlz4'));
 
 	// Don't keep backups indefinitely, follow the same rules as Firefox does, keep a limited number and rotate them out.
 	let existingBackups = [];
@@ -130,14 +165,14 @@ async function backupCurrentSession(prefixSeg = '-update.js-', timesuffix = null
 		// a copy of the current session, for crash-protection
 		if(window.PathUtils.filename(file).startsWith(prefix)) {
 			let val = window.PathUtils.filename(file).substr(prefix.length);
-			existingBackups.push(val);
+			if(/^(?:\d{13,14}|\d{8}-\d{6})\.json(?:lz4)?$/.test(val)) { existingBackups.push(val); }
 		}
 	}
 
 	let max = Services.prefs.getIntPref('browser.sessionstore.upgradeBackup.maxUpgradeBackups');
 	if(existingBackups.length > max) {
 		// keep the most recently created files
-		existingBackups.sort(function(a, b) { return parseInt(b.replace(/\D/g,'')) - parseInt(a.replace(/\D/g,'')); });
+		existingBackups.sort((a, b) => parseInt(b.replace('-', '')) - parseInt(a.replace('-', '')));
 		for(let seed of existingBackups.splice(max)) {
 			await window.IOUtils.remove(window.PathUtils.join(backupsDir, prefix + seed));
 		}
