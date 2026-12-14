@@ -271,11 +271,11 @@ this.TabView = {
 		// we can't wait for the panel view here since expiration may run before it is initialized
 		PageThumbs.addExpirationFilter(this);
 
-		Piggyback.add('TabView', window, 'WindowIsClosing', () => {
+		Piggyback.add('TabView', window, 'WindowIsClosing', event => {
 			if(this.hide()) {
 				return false;
 			}
-			return window._WindowIsClosing();
+			return window._WindowIsClosing(event);
 		});
 
 		let parent = window.SessionWindowUI ?? window;

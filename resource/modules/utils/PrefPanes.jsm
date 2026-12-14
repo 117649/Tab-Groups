@@ -307,23 +307,17 @@ this.PrefPanes = {
 		Windows.callOnAll(aWindow => {
 			for(let tab of aWindow.gBrowser.tabs) {
 				if(this.ours(tab.linkedBrowser.currentURI.spec)) {
-					aWindow.gBrowser.removeTab(tab);
+					aWindow.gBrowser.removeTab(tab, { skipSessionStore: true });
 				}
 			}
 
-			// since we're disabling the add-on there's really no point in keeping closed tabs references to our preferences tab, as they won't be valid anymore
-			if(aWindow.__SSi && aWindow.SessionStore) {
-				let closedTabs = aWindow.SessionStore.getClosedTabDataForWindow(aWindow);
-
-				for(let closedTab of closedTabs) {
-					let state = closedTab.state;
-					if(state && state.entries && state.entries.length) {
-						for(let entry of state.entries) {
-							if(this.ours(entry.url)) {
-								aWindow.SessionStore.forgetClosedTabById(closedTab.closedId, aWindow);
-								break;
-							}
-						}
+			// Only forget tabs closed on our preferences page, not pages that visited it earlier.
+			let { SessionStore } = aWindow;
+			if(SessionStore && (aWindow.__SSi || SessionStore.getWindowId?.(aWindow))) {
+				for(let { state, closedId } of SessionStore.getClosedTabDataForWindow(aWindow)) {
+					let entry = state?.entries?.[(state.index || state.entries.length) - 1];
+					if(entry?.url && this.ours(entry.url)) {
+						SessionStore.forgetClosedTabById(closedId, aWindow);
 					}
 				}
 			}
@@ -331,7 +325,8 @@ this.PrefPanes = {
 	},
 
 	ours: function(spec) {
-		return spec.startsWith(this.chromeUri) || (this.aboutUri && spec.startsWith(this.aboutUri.spec));
+		spec = spec.split(/[?#]/, 1)[0];
+		return spec == this.chromeUri || spec == this.aboutUri?.spec;
 	},
 
 	initWindow: function(aWindow) {
