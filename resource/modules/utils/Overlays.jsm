@@ -779,10 +779,14 @@ this.Overlays = {
 	insertInlineEventHandler: (node, textContent) => Cu.evalInSandbox(`(function(event){${textContent}})`, Globals.getSandbox(node), null, node.baseURI + `?${objName}.Inline#${node.id}`, 1),
 
 	isCSPstrict: function (aWindow) {
-		return (Globals.evtInline ?? (Globals.evtInline = new WeakMap())).getOrInsertComputed(aWindow, _ => !(aWindow.document.csp ?? aWindow.document.policyContainer.csp).getAllowsInline(
-			Ci.nsIContentSecurityPolicy.SCRIPT_SRC_ATTR_DIRECTIVE,
-			false, "", false, null, null, "", 0, 1
-		))
+		let cache = Globals.evtInline ??= new WeakMap();
+		if(!cache.has(aWindow)) {
+			cache.set(aWindow, !(aWindow.document.csp ?? aWindow.document.policyContainer.csp).getAllowsInline(
+				Ci.nsIContentSecurityPolicy.SCRIPT_SRC_ATTR_DIRECTIVE,
+				false, "", false, null, null, "", 0, 1
+			));
+		}
+		return cache.get(aWindow);
 	},
 
 	getWidgetData: function(aWindow, node, palette) {

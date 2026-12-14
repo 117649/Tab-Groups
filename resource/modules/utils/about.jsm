@@ -61,7 +61,7 @@ this.about = {
 		this.checkUpdates();
 
 		// need to get the changelog in order to populate the list of changes
-		xmlHttpRequest('resource://'+objPathString+'/changelog.json', (xmlhttp) => {
+		xmlHttpRequest('chrome://'+objPathString+'-resource/content/changelog.json', (xmlhttp) => {
 			if(xmlhttp.readyState == 4 && xmlhttp.response) {
 				this.changelog = xmlhttp.response;
 

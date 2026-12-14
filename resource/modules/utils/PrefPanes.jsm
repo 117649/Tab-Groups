@@ -185,15 +185,21 @@ this.PrefPanes = {
 	},
 
 	// Show the user a notification about the add-on having been updated.
-	showToaster: function() {
+	showToaster: async function() {
 		try {
-			let icon = "chrome://"+objPathString+"/skin/icon.png";
+			let icon = Services.io.newURI("chrome://"+objPathString+"/skin/icon.png");
 			let title = Strings.get('utils-toaster', 'title');
 			let text = Strings.get('utils-toaster', 'line1', [ [ '$vx', AddonData.version ] ])+'\n'+Strings.get('utils-toaster', 'line2');
 			let name = 'toast-'+objName+'-updated';
 
 			let alertsService = Cc["@mozilla.org/alerts-service;1"].getService(Ci.nsIAlertsService);
-			alertsService.showAlertNotification(icon, title, text, true, "", this, name);
+			let alert = Cc["@mozilla.org/alert-notification;1"].createInstance(Ci.nsIAlertNotification);
+			alert.init(name, icon.spec, title, text, true, "");
+			// Native desktop alerts need the decoded image.
+			try {
+				alert.image = await ChromeUtils.fetchDecodedImage(icon, NetUtil.newChannel({ uri: icon, loadUsingSystemPrincipal: true }));
+			} catch { /* Older alerts only accept the icon URL. */ }
+			alertsService.showAlert(alert, this);
 		}
 		catch(ex) {
 			Cu.reportError(ex);
