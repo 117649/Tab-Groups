@@ -1,6 +1,18 @@
 {
-	"current":"2.5.1",
+	"current":"2.6.0",
 	"releases": {
+		"2.6.0":{
+			"date":"December 26, 2026",
+			"notes":[
+				["changed","In Classic view, keep gaps while moving or resizing groups and undo temporary adjustments as you drag away"],
+				["bugfix","Remove closed tabs from pending Panorama searches and ignore stale favicons after navigation"],
+				["bugfix","Keep private windows out of session backups and legacy imports, and honor Firefox session encryption settings"],
+				["bugfix","Verify the number of imported tabs in each destination group before reporting success and preserve recently closed groups"],
+				["bugfix","Protect existing groups during session restore, migration, and tab undo"],
+				["bugfix","Preserve unrelated recently closed tabs when closing preferences"],
+				["bugfix","Restore overlay commands, update notifications, and changelog loading across Firefox versions"]
+			]
+		},
 		"2.5.1":{
 			"date":"November 12, 2026",
 			"notes":[
